@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>صوتي</title>
+<style>
+  body{font-family:system-ui;max-width:520px;margin:auto;padding:16px;background:#f4f7fb;text-align:center}
+  video{width:100%;border-radius:16px;transform:scaleX(-1);background:#000}
+  input,button{font:inherit;padding:12px;margin:4px;border-radius:10px;border:1px solid #ccd}
+  button{background:#2563eb;color:#fff;border:0}
+  button:disabled{opacity:.5}
+  #out{font-size:1.6rem;font-weight:bold;min-height:2.2em}
+</style>
+</head>
+<body>
+<h1>🗣️ صوتي</h1>
+<p id="status">جارٍ التحميل...</p>
+<video id="video" autoplay muted playsinline></video>
+<div id="out"></div>
+<button id="talk" disabled>🎤 تكلّم</button>
+<hr>
+<h3>علّمني جملة (سجّلها 3 مرات على الأقل)</h3>
+<input id="phrase" placeholder="مثال: أريد ماء">
+<button id="train" disabled>تسجيل</button>
+<div id="list"></div>
+<button id="clear">مسح الكل</button>
+<p>دقة المطابقة (يمين = أكثر تساهلاً)<br>
+<input type="range" id="limit" min="0.1" max="1.2" step="0.05" value="0.5" dir="ltr"></p>
+
+<script type="module">
+import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = id => document.getElementById(id);
+let data = [];
+try { data = JSON.parse(localStorage.getItem("sawti")) || []; } catch {}
+let frames = null, mode = null, landmarker;
+
+function save() {
+  try { localStorage.setItem("sawti", JSON.stringify(data)); } catch {}
+  render();
+}
+function speak(text) {
+  $("out").textContent = text;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "ar-SA";
+  speechSynthesis.cancel();
+  speechSynthesis.speak(u);
+}
+function render() {
+  const count = {};
+  data.forEach(d => count[d.text] = (count[d.text] || 0) + 1);
+  $("list").replaceChildren(...Object.entries(count).map(([t, n]) => {
+    const b = document.createElement("button");
+    b.textContent = `${t} (${n})`;
+    b.onclick = () => speak(t);
+    return b;
+  }));
+}
+// مقارنة حركتين حتى لو اختلفت سرعتهما (DTW)
+function dtw(a, b) {
+  let prev = Array(b.length + 1).fill(Infinity);
+  prev[0] = 0;
+  for (const x of a) {
+    const cur = [Infinity];
+    b.forEach((y, j) => {
+      const d = Math.hypot(...x.map((v, k) => v - y[k]));
+      cur.push(d + Math.min(prev[j], prev[j + 1], cur[j]));
+    });
+    prev = cur;
+  }
+  return prev[b.length] / (a.length + b.length);
+}
+function toggle(type) {
+  const btn = $(type);
+  if (!mode) {
+    if (type === "train" && !$("phrase").value.trim()) return alert("اكتب الجملة أولاً");
+    mode = type; frames = [];
+    btn.textContent = "⏹️ إيقاف";
+    $(type === "talk" ? "train" : "talk").disabled = true;
+    return;
+  }
+  mode = null;
+  $("talk").textContent = "🎤 تكلّم";
+  $("train").textContent = "تسجيل";
+  $("talk").disabled = $("train").disabled = false;
+  if (frames.length < 8) return alert("التسجيل قصير أو الوجه غير ظاهر");
+  if (type === "train") {
+    data.push({ text: $("phrase").value.trim(), frames });
+    return save();
+  }
+  let best = null, score = Infinity;
+  for (const d of data) {
+    const s = dtw(frames, d.frames);
+    if (s < score) { score = s; best = d.text; }
+  }
+  if (best && score <= +$("limit").value) speak(best);
+  else $("out").textContent = "لم أفهم، حاول مجدداً";
+}
+$("talk").onclick = () => toggle("talk");
+$("train").onclick = () => toggle("train");
+$("clear").onclick = () => { if (confirm("مسح كل الجمل؟")) { data = []; save(); } };
+render();
+
+try {
+  const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  landmarker = await FaceLandmarker.createFromOptions(files, {
+    baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" },
+    runningMode: "VIDEO",
+    outputFaceBlendshapes: true
+  });
+  const video = $("video");
+  video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+  await video.play();
+  $("status").textContent = "جاهز ✅";
+  $("talk").disabled = $("train").disabled = false;
+  let last = -1;
+  (function loop() {
+    if (video.currentTime !== last) {
+      last = video.currentTime;
+      const shapes = landmarker.detectForVideo(video, performance.now()).faceBlendshapes?.[0];
+      if (mode && shapes) frames.push(shapes.categories
+        .filter(c => /^(mouth|jaw)/.test(c.categoryName))
+        .map(c => +c.score.toFixed(3)));
+    }
+    requestAnimationFrame(loop);
+  })();
+} catch (e) {
+  $("status").textContent = "خطأ: " + e.message;
+}
+</script>
+</body>
+</html>
